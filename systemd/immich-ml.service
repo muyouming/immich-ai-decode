@@ -1,0 +1,18 @@
+[Unit]
+Description=Immich machine learning server (CLIP / face / OCR)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/immich-machine-learning
+ExecStart=/opt/immich-machine-learning/.venv/bin/python -m immich_ml
+Environment=IMMICH_HOST=0.0.0.0
+Environment=IMMICH_PORT=3003
+Environment=TZ=Asia/Shanghai
+Environment=PATH=/opt/immich-machine-learning/.venv/bin:/root/.local/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

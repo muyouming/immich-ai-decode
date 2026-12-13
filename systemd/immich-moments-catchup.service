@@ -1,0 +1,6 @@
+[Unit]
+Description=Start moments index jobs to pick up newly uploaded assets
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl start immich-moments-index-visual-0.service immich-moments-index-visual-1.service immich-moments-index-visual-2.service immich-moments-index-audio-0.service immich-moments-index-audio-1.service

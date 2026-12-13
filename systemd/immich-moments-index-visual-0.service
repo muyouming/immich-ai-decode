@@ -1,0 +1,17 @@
+[Unit]
+Description=Immich moments visual indexing, shard 0/3
+After=network-online.target immich-ml.service
+Wants=immich-ml.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root
+ExecStart=/root/.local/bin/immich-moments index --phase visual -c /root/.local/share/immich-moments/immich-moments.toml
+Environment=MOMENTS_SHARD=0/3
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

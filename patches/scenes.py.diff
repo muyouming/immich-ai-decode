@@ -1,0 +1,303 @@
+--- patches/scenes.py.orig-1.3.2	2026-12-13 21:56:18.442455000 +0900
++++ patches/scenes.py.patched	2026-12-13 21:56:18.442882000 +0900
+@@ -4,13 +4,23 @@
+ 
+ import logging
+ import math
++import subprocess
+ from dataclasses import dataclass
++from fractions import Fraction
+ from pathlib import Path
+ 
++import numpy as np
++
+ from .errors import MediaError
+-from .media import MediaInfo
++from .media import MediaInfo, ffmpeg_path, ffprobe_path
+ 
++DETECT_WIDTH = 1280
++"""Width the detector sees frames at, matching the 640px frames CLIP is fed (media.py)."""
+ 
++VAAPI_DEVICE = "/dev/dri/renderD128"
++"""Render node passed through to the container; a box without it falls back to OpenCV."""
++
++
+ @dataclass(slots=True)
+ class Scene:
+     idx: int
+@@ -66,6 +76,234 @@
+     return [Scene(idx, start, end) for idx, (start, end) in enumerate(spans)]
+ 
+ 
++@dataclass(slots=True)
++class _StreamMeta:
++    width: int
++    height: int
++    fps: Fraction | None
++    duration: float | None
++    frames: int | None
++    rotation: int = 0
++
++
++def _stream_meta(path: Path) -> _StreamMeta:
++    """Probe geometry and timing; the pipe stream needs them before the first read()."""
++    import json
++
++    result = subprocess.run(
++        [
++            ffprobe_path(),
++            "-v",
++            "error",
++            "-select_streams",
++            "v:0",
++            "-show_entries",
++            "stream=width,height,r_frame_rate,nb_frames,duration,side_data_list",
++            "-show_entries",
++            "format=duration",
++            "-of",
++            "json",
++            str(path),
++        ],
++        capture_output=True,
++        text=True,
++        check=True,
++    )
++    data = json.loads(result.stdout)
++    stream = (data.get("streams") or [{}])[0]
++    rotation = 0
++    for side in stream.get("side_data_list") or []:
++        if "rotation" in side:
++            try:
++                rotation = int(round(float(side["rotation"]))) % 360
++            except (TypeError, ValueError):
++                rotation = 0
++            break
++    fps: Fraction | None = None
++    try:
++        fps = Fraction(str(stream.get("r_frame_rate")))
++    except (ValueError, ZeroDivisionError):
++        fps = None
++    duration: float | None = None
++    for value in (stream.get("duration"), (data.get("format") or {}).get("duration")):
++        try:
++            duration = float(value)
++            break
++        except (TypeError, ValueError):
++            continue
++    frames: int | None = None
++    try:
++        declared = int(stream.get("nb_frames") or 0)
++        if declared > 0:
++            frames = declared
++    except (TypeError, ValueError):
++        frames = None
++    if frames is None and duration and fps:
++        frames = round(duration * float(fps))
++    return _StreamMeta(int(stream["width"]), int(stream["height"]), fps, duration, frames, rotation)
++
++
++class _DownscaledPipeStream:
++    """ffmpeg VAAPI-decoded, VPP-downscaled frames at DETECT_WIDTH, piped into PySceneDetect.
++
++    The OpenCV backend decodes at native resolution -- about 7 fps on 4K60 phone video, which
++    is essentially the whole cost of the visual pass. The iGPU does the decode and the scale
++    here (scale_vaapi + hwdownload, ~130 fps on 4K10-bit); ContentDetector's frame difference
++    metric is invariant to a uniform scale and to rotation (hence -noautorotate), so what
++    changes is speed, not the cuts that matter. Frames leave the pipe as nv12 and become BGR
++    here, because the auto-inserted nv12-to-bgr24 converter after a hardware filter is what
++    every hw->sw combination kept failing on.
++
++    Duck-types the part of scenedetect's VideoStream that SceneManager.detect_scenes touches;
++    every attribute the detector or the manager may read is implemented, and a pipe that dies
++    mid-stream reports a short frame count rather than an error, which _content_cuts checks.
++    """
++
++    def __init__(self, path: Path) -> None:
++        self._path = str(path)
++        meta = _stream_meta(path)
++        # Cap at native width: upscaling a small clip changes the detector's frame-difference
++        # statistic (f64b266e, 360p: 139 cuts at native vs 213 upscaled to 1280).
++        self._native_w = meta.width
++        self._rotation = meta.rotation
++        # Pipe geometry is the stored (post-scale) frame; display geometry swaps for rotation.
++        self._pipe_w = min(DETECT_WIDTH, meta.width) & ~1
++        self._pipe_h = max(round(meta.height * self._pipe_w / meta.width / 2) * 2, 2)
++        self._w, self._h = (self._pipe_h, self._pipe_w) if self._rotation in (90, 270) else (self._pipe_w, self._pipe_h)
++        self._fps = meta.fps or Fraction(30)
++        self._duration = meta.duration
++        self._expected = meta.frames
++        self._n = 0
++        self._proc = self._spawn()
++
++    def _spawn(self) -> subprocess.Popen:
++        # Always route through the VPP: on 8-bit sources the direct vaapi->nv12 download is
++        # ENOSYS in this libvpl build, and scale_vaapi at native size is a cheap copy.
++        scale = f"scale_vaapi=w={self._pipe_w}:h={self._pipe_h},"
++        return subprocess.Popen(
++            [
++                ffmpeg_path(),
++                "-hide_banner",
++                "-loglevel",
++                "error",
++                "-nostdin",
++                "-hwaccel",
++                "vaapi",
++                "-hwaccel_device",
++                VAAPI_DEVICE,
++                "-hwaccel_output_format",
++                "vaapi",
++                "-noautorotate",
++                "-i",
++                self._path,
++                "-vf",
++                f"{scale}hwdownload",
++                "-f",
++                "rawvideo",
++                "-pix_fmt",
++                "nv12",
++                "-",
++            ],
++            stdout=subprocess.PIPE,
++        )
++
++    # ---- scenedetect surface ------------------------------------------------
++
++    @property
++    def path(self) -> str:
++        return self._path
++
++    @property
++    def name(self) -> str:
++        return Path(self._path).stem
++
++    @property
++    def is_seekable(self) -> bool:
++        return False
++
++    @property
++    def frame_rate(self) -> Fraction:
++        return self._fps
++
++    @property
++    def duration(self):
++        from scenedetect import FrameTimecode
++
++        if not self._duration:
++            return None
++        return FrameTimecode(timecode=self._duration, fps=self._fps)
++
++    @property
++    def frame_size(self) -> tuple[int, int]:
++        return (self._w, self._h)
++
++    # Rotation is applied per frame below, so frame_size already reports display orientation.
++
++    @property
++    def aspect_ratio(self) -> float:
++        return self._w / self._h
++
++    @property
++    def position(self):
++        from scenedetect import FrameTimecode
++
++        return FrameTimecode(timecode=self._n / float(self._fps), fps=self._fps)
++
++    @property
++    def position_ms(self) -> float:
++        return self._n / float(self._fps) * 1000.0
++
++    @property
++    def frame_number(self) -> int:
++        return self._n
++
++    @property
++    def base_timecode(self):
++        from scenedetect import FrameTimecode
++
++        return FrameTimecode(timecode=0, fps=self._fps)
++
++    @property
++    def expected_frames(self) -> int | None:
++        return self._expected
++
++    def read(self, decode: bool = True) -> np.ndarray | bool:
++        size = self._pipe_w * self._pipe_h * 3 // 2
++        buf = self._proc.stdout.read(size)
++        if len(buf) < size:
++            return False
++        self._n += 1
++        import cv2
++
++        yuv = np.frombuffer(buf, dtype=np.uint8).reshape(self._pipe_h * 3 // 2, self._pipe_w)
++        frame = cv2.cvtColor(yuv, cv2.COLOR_YUV420p2BGR)
++        if self._rotation == 90 or self._rotation == 270:
++            frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
++        elif self._rotation == 180:
++            frame = cv2.rotate(frame, cv2.ROTATE_180)
++        return frame
++
++    def reset(self) -> None:
++        self._close_proc()
++        self._n = 0
++        self._proc = self._spawn()
++
++    def seek(self, target) -> None:
++        from scenedetect import FrameTimecode
++
++        want = FrameTimecode(timecode=target, fps=self._fps).seconds
++        while self._n / float(self._fps) < want and self.read():
++            pass
++
++    def close(self) -> None:
++        self._close_proc()
++
++    def _close_proc(self) -> None:
++        if self._proc.poll() is None:
++            self._proc.kill()
++        self._proc.stdout.close()
++
++
+ def _content_cuts(path: Path, *, threshold: float, min_seconds: float) -> list[tuple[float, float]]:
+     from scenedetect import ContentDetector, SceneManager, open_video
+     from scenedetect.video_stream import VideoOpenFailure
+@@ -74,13 +312,34 @@
+     # is printed through our root handler whether or not the user asked for logging.
+     logging.getLogger("pyscenedetect").setLevel(logging.getLogger().getEffectiveLevel())
+ 
++    def detect(video) -> list[tuple[float, float]]:
++        fps = video.frame_rate or Fraction(30)
++        manager = SceneManager()
++        manager.add_detector(ContentDetector(threshold=threshold, min_scene_len=max(int(min_seconds * float(fps)), 1)))
++        processed = manager.detect_scenes(video, show_progress=False)
++        return [(start.get_seconds(), end.get_seconds()) for start, end in manager.get_scene_list()], processed
++
++    stream: _DownscaledPipeStream | None = None
+     try:
++        stream = _DownscaledPipeStream(path)
++        cuts, processed = detect(stream)
++        # A pipe killed mid-stream yields a short frame count instead of an error, and the cuts
++        # would be silently wrong, so require (almost) the whole file to have been decoded.
++        if stream.expected_frames and processed < stream.expected_frames * 0.98:
++            raise ValueError(f"pipe decoded {processed} of {stream.expected_frames} frames")
++        return cuts
++    except (OSError, ValueError, MediaError):
++        pass
++    finally:
++        if stream is not None:
++            stream.close()
++
++    try:
+         video = open_video(str(path))
+     except VideoOpenFailure as exc:
+         raise MediaError(f"PySceneDetect could not open {path.name}: {exc}") from exc
+-
+-    fps = video.frame_rate or 30.0
+-    manager = SceneManager()
+-    manager.add_detector(ContentDetector(threshold=threshold, min_scene_len=max(int(min_seconds * fps), 1)))
+-    manager.detect_scenes(video, show_progress=False)
+-    return [(start.get_seconds(), end.get_seconds()) for start, end in manager.get_scene_list()]
++    try:
++        cuts, _ = detect(video)
++        return cuts
++    finally:
++        video.close()
