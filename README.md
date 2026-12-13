@@ -128,3 +128,28 @@ the pipe raises and everything falls back to the OpenCV backend — slower, stil
 - Proxmox VE, unprivileged LXC (Debian 13), Intel i5-13500H, iGPU on `/dev/dri/renderD128`
 - immich server on a Synology NAS (`:2283`), ML + indexers in the LXC
 - immich-moments 1.3.2, scenedetect 0.7.4, opencv 5.1, faster-whisper 1.2.1
+
+## ML server sizing (the other half of the pipeline)
+
+After the decode pipe, the shards no longer wait on decoding — py-spy on a live shard
+shows the time split as **~40% streaming the original from the NAS, ~26% numpy scene
+detection, ~12-24% waiting on ML `/predict`**. It is a mix, not one bottleneck, so
+worker count is a secondary lever. Measured on the 16-thread box:
+
+| config | offline aggregate CLIP throughput | live 3-shard rate |
+|---|---|---|
+| 2 workers × intra 8 (immich default-ish) | 10.9 img/s | 23.8 /min (one window) |
+| **4 × 4** | 19.1 img/s | 36 /min (post-restart window) |
+| **6 × 3** | 22.7 img/s | ~19 /min (three stable windows) |
+| 8 × 2 | 27.2 img/s | 15.4 /min (window included guest stops) |
+
+`systemd/immich-ml.service.d/override.conf` ships **6 workers × 3 intra-op threads**:
+the best offline number that fits memory alongside the indexers (8 workers × ~0.9 GiB
+each pressed the 12 GiB LXC), and 8×2 measured worst live. Live windows vary ±30% with
+asset mix (video length dominates), so treat the table as ordering, not gospel.
+
+Also worth knowing: the PyPI `onnxruntime` 1.31 wheel exposes only
+`AzureExecutionProvider` + `CPUExecutionProvider` — **no QSV and no OpenVINO EP** — and
+OpenVINO in the LXC sees only the CPU (no GPU plugin). So CLIP/face/OCR run on CPU EP
+with `intra_op=3` per worker; there is no iGPU shortcut for inference here, only for the
+decode VPP above.
